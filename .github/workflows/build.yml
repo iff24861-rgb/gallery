@@ -1,0 +1,290 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/gallery
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Gallery"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF_FILE
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.example.gallery"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.example.gallery"; minSdk = 28; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              buildFeatures { compose = true }
+              composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.0")
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("io.coil-kt:coil-compose:2.6.0")
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32"/>
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28"/>
+              <application android:label="Gallery" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/java/com/example/gallery/MainActivity.kt <<'EOF_FILE'
+          package com.example.gallery
+          
+          import android.Manifest
+          import android.content.ContentUris
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.pm.PackageManager
+          import android.graphics.*
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.compose.setContent
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.gestures.detectTransformGestures
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.grid.*
+          import androidx.compose.foundation.pager.HorizontalPager
+          import androidx.compose.foundation.pager.rememberPagerState
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.layout.ContentScale
+          import androidx.compose.ui.layout.onSizeChanged
+          import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.unit.IntSize
+          import androidx.compose.ui.unit.dp
+          import androidx.core.content.ContextCompat
+          import coil.compose.AsyncImage
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.text.SimpleDateFormat
+          import java.util.*
+          
+          data class Img(val id: Long, val uri: Uri, val date: Long)
+          
+          val PERM = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+          
+          class MainActivity : ComponentActivity() {
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  setContent {
+                      MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                          Surface(Modifier.fillMaxSize()) { App() }
+                      }
+                  }
+              }
+          }
+          
+          fun load(ctx: Context): List<Img> {
+              val base = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+              val out = mutableListOf<Img>()
+              ctx.contentResolver.query(base, arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_ADDED), null, null,
+                  "${MediaStore.Images.Media.DATE_ADDED} DESC")?.use { c ->
+                  while (c.moveToNext()) { val id = c.getLong(0); out += Img(id, ContentUris.withAppendedId(base, id), c.getLong(1)) }
+              }
+              return out
+          }
+          
+          @Composable
+          fun App() {
+              val ctx = LocalContext.current
+              var imgs by remember { mutableStateOf(listOf<Img>()) }
+              var ok by remember { mutableStateOf(ContextCompat.checkSelfPermission(ctx, PERM) == PackageManager.PERMISSION_GRANTED) }
+              var rev by remember { mutableIntStateOf(0) }
+              var cols by remember { mutableIntStateOf(4) }
+              var view by remember { mutableIntStateOf(-1) }
+              var edit by remember { mutableStateOf<Uri?>(null) }
+              val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok = it }
+              LaunchedEffect(Unit) { if (!ok) ask.launch(PERM) }
+              LaunchedEffect(ok, rev) { if (ok) imgs = withContext(Dispatchers.IO) { load(ctx) } }
+          
+              val e = edit
+              if (e != null) { BlurEditor(e, { edit = null }) { edit = null; rev++ }; return }
+              if (view >= 0) { Viewer(imgs, view, { view = -1 }) { edit = it }; return }
+          
+              Column(Modifier.fillMaxSize().statusBarsPadding()) {
+                  Row(Modifier.fillMaxWidth().padding(16.dp, 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text("ছবি", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                      TextButton({ cols = if (cols >= 5) 2 else cols + 1 }) { Text("⊞ $cols") }
+                  }
+                  val fmt = SimpleDateFormat("EEEE, d MMMM", Locale.getDefault())
+                  val groups = imgs.groupBy { fmt.format(Date(it.date * 1000)) }
+                  LazyVerticalGrid(GridCells.Fixed(cols), contentPadding = PaddingValues(2.dp),
+                      horizontalArrangement = Arrangement.spacedBy(2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                      groups.forEach { (d, l) ->
+                          item(span = { GridItemSpan(maxLineSpan) }) { Text(d, Modifier.padding(12.dp, 14.dp, 12.dp, 6.dp), fontWeight = FontWeight.SemiBold) }
+                          items(l, key = { it.id }) { im ->
+                              AsyncImage(im.uri, null, Modifier.aspectRatio(1f).clickable { view = imgs.indexOf(im) }, contentScale = ContentScale.Crop)
+                          }
+                      }
+                  }
+              }
+          }
+          
+          @Composable
+          fun Viewer(l: List<Img>, start: Int, onClose: () -> Unit, onEdit: (Uri) -> Unit) {
+              val ps = rememberPagerState(start) { l.size }
+              BackHandler(onBack = onClose)
+              Box(Modifier.fillMaxSize().background(Color.Black)) {
+                  HorizontalPager(ps) { AsyncImage(l[it].uri, null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+                  Row(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                      Button({ onEdit(l[ps.currentPage].uri) }) { Text("ব্লার") }
+                      OutlinedButton(onClose) { Text("বন্ধ") }
+                  }
+              }
+          }
+          
+          fun decode(ctx: Context, u: Uri): Bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(ctx.contentResolver, u)) { d, i, _ ->
+              d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+              d.setTargetSampleSize((maxOf(i.size.width, i.size.height) / 2048).coerceAtLeast(1))
+          }
+          
+          fun thumb(b: Bitmap): Bitmap {
+              val k = 1000f / maxOf(b.width, b.height)
+              return if (k >= 1f) b else Bitmap.createScaledBitmap(b, (b.width * k).toInt(), (b.height * k).toInt(), true)
+          }
+          
+          fun blurred(src: Bitmap, s: Float): Bitmap {
+              val f = 1f + s * 30f
+              val sm = Bitmap.createScaledBitmap(src, (src.width / f).toInt().coerceAtLeast(2), (src.height / f).toInt().coerceAtLeast(2), true)
+              return Bitmap.createScaledBitmap(sm, src.width, src.height, true)
+          }
+          
+          // circle=true: গোল ফোকাস (মাঝখান পরিষ্কার), false: লাইন ফোকাস (মাঝের বেল্ট পরিষ্কার)
+          fun compose(src: Bitmap, circle: Boolean, s: Float, cx: Float, cy: Float, r: Float): Bitmap {
+              val w = src.width.toFloat(); val h = src.height.toFloat()
+              val out = src.copy(Bitmap.Config.ARGB_8888, true)
+              val layer = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+              val lc = Canvas(layer)
+              lc.drawBitmap(blurred(src, s), 0f, 0f, null)
+              val black = android.graphics.Color.BLACK
+              val p = Paint(Paint.ANTI_ALIAS_FLAG)
+              p.xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
+              p.shader = if (circle)
+                  RadialGradient(cx * w, cy * h, r * w, intArrayOf(0, 0, black), floatArrayOf(0f, .6f, 1f), Shader.TileMode.CLAMP)
+              else
+                  LinearGradient(0f, (cy - r) * h, 0f, (cy + r) * h, intArrayOf(black, 0, 0, black), floatArrayOf(0f, .3f, .7f, 1f), Shader.TileMode.CLAMP)
+              lc.drawRect(0f, 0f, w, h, p)
+              Canvas(out).drawBitmap(layer, 0f, 0f, null)
+              return out
+          }
+          
+          fun save(ctx: Context, b: Bitmap): Boolean {
+              val v = ContentValues().apply {
+                  put(MediaStore.Images.Media.DISPLAY_NAME, "BLUR_${System.currentTimeMillis()}.jpg")
+                  put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                  put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Gallery")
+              }
+              val u = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v) ?: return false
+              ctx.contentResolver.openOutputStream(u)?.use { b.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+              return true
+          }
+          
+          @Composable
+          fun BlurEditor(uri: Uri, onClose: () -> Unit, onSaved: () -> Unit) {
+              val ctx = LocalContext.current
+              val scope = rememberCoroutineScope()
+              var src by remember { mutableStateOf<Bitmap?>(null) }
+              LaunchedEffect(uri) { src = withContext(Dispatchers.IO) { decode(ctx, uri) } }
+              var circle by remember { mutableStateOf(true) }
+              var s by remember { mutableFloatStateOf(.5f) }
+              var cx by remember { mutableFloatStateOf(.5f) }
+              var cy by remember { mutableFloatStateOf(.5f) }
+              var r by remember { mutableFloatStateOf(.3f) }
+              var box by remember { mutableStateOf(IntSize(1, 1)) }
+              BackHandler(onBack = onClose)
+              Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+                  val b = src
+                  Box(Modifier.weight(1f).fillMaxWidth(), Alignment.Center) {
+                      if (b == null) CircularProgressIndicator() else {
+                          val th = remember(b) { thumb(b) }
+                          val prev = remember(th, circle, s, cx, cy, r) { compose(th, circle, s, cx, cy, r).asImageBitmap() }
+                          Image(prev, null, Modifier.aspectRatio(b.width.toFloat() / b.height).onSizeChanged { box = it }
+                              .pointerInput(Unit) {
+                                  detectTransformGestures { _, pan, zoom, _ ->
+                                      cx = (cx + pan.x / box.width).coerceIn(0f, 1f)
+                                      cy = (cy + pan.y / box.height).coerceIn(0f, 1f)
+                                      r = (r * zoom).coerceIn(.08f, .9f)
+                                  }
+                              })
+                      }
+                  }
+                  Text("ছবিতে টেনে ফোকাস সরান, দুই আঙুলে বড়-ছোট করুন", Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.bodySmall)
+                  Row(Modifier.padding(16.dp, 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      FilterChip(circle, { circle = true }, { Text("গোল") })
+                      FilterChip(!circle, { circle = false }, { Text("লাইন") })
+                  }
+                  Slider(s, { s = it }, Modifier.padding(horizontal = 16.dp))
+                  Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.End) {
+                      TextButton(onClose) { Text("বাতিল") }
+                      Button({
+                          if (b != null) scope.launch {
+                              val done = withContext(Dispatchers.IO) { save(ctx, compose(b, circle, s, cx, cy, r)) }
+                              Toast.makeText(ctx, if (done) "সেভ হয়েছে" else "সেভ করা যায়নি", Toast.LENGTH_SHORT).show()
+                              if (done) onSaved()
+                          }
+                      }) { Text("সেভ") }
+                  }
+              }
+          }
+          EOF_FILE
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gallery-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
